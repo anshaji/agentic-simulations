@@ -1,0 +1,15 @@
+# respondent-level files and raw model outputs are excluded from publication
+# (only short persona text derived from them, with no IDs, was sent to the API)
+data/
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+# LaTeX build files
+writeup/*.aux
+writeup/*.log
+writeup/*.out
+# RStudio by-products (preview of README.md, empty history file)
+README.html
+.Rhistory
+.Rproj.user/

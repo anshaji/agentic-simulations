@@ -1,0 +1,317 @@
+"""Task A: descriptives, statistical benchmarks, the theory model and reliability.
+
+1. How stated desires moved between rounds (descriptive checks).
+2. Cross-fitted predictors of the round-4 answer: population median, OLS,
+   gradient boosting, and a small theory model; completeness of each relative to
+   gradient boosting (Fudenberg, Kleinberg, Liang & Mullainathan 2022).
+3. Reliability of a single answer (Heise three-wave model) with a bootstrap interval.
+4. Out-of-cohort test on the respondents assigned the version that asks Q54 after the recall questions.
+
+Strict design: predictors use round 1-3 information only.
+Writes aggregates only, to results/taskA_2_theory_ml.md, and each person's
+cross-fitted predictions to data/cp2_preds.pkl (git-ignored).
+
+Run:  .venv/bin/python -I src/theory_and_ml.py
+"""
+import os
+import sys
+
+import numpy as np
+import pandas as pd
+from sklearn.ensemble import HistGradientBoostingRegressor
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # src/ is not on sys.path under python -I
+from common import DATA, RESULTS  # noqa: E402
+
+rng = np.random.default_rng(20261202)
+p = pd.read_pickle(os.path.join(DATA, "panel.pkl"))
+p["female"] = p.base_female
+
+FEAT = ["des_k3", "des_k2", "female", "base_yob", "age_k3", "births", "sons_k3", "daughters_k3",
+        "married", "urban_k3", "religion_k3", "demsat_k3", "risk_lottery5k_k3", "trust_k2",
+        "earn12m_usd_k3", "grade", "psdp_treat", "years_treat", "gsp", "voced"]
+# First draft of the theory model (9 fitted terms), kept to show what was revised.
+THEORY = ["past_avg", "floor", "room", "no_son", "unmarried", "female", "grade_f", "grade_miss", "age_f"]
+# Revised theory model: noisy measurement + adaptive preferences. The weight on past answers is not a
+# free regression coefficient: it comes from the correlations between rounds 2, 3 and 4 in the
+# training folds (lambda = r23 with one past answer; (r13 + r23) / (1 + r12) with two). It therefore
+# uses other people's round-4 answers, never the predicted person's. Four slopes and an intercept are
+# then fitted by OLS on the remainder.
+REV = ["births", "floor", "no_son", "female"]
+
+
+def add_features(df, ref=None):
+    """Model features. `ref` supplies the medians used to fill missing schooling and age."""
+    d = df.copy()
+    d["births"] = d.births_k3.fillna(0)
+    d["married"] = (d.evermarried_k3 == 1).astype(float)
+    d["age_k3"] = d.year_k3 - d.base_yob
+    d["grade"] = d.grade_k3
+    for c in FEAT:
+        d[c] = pd.to_numeric(d[c], errors="coerce")
+    d["past_avg"] = d[["des_k2", "des_k3"]].mean(axis=1)            # averages out answer noise
+    d["floor"] = np.maximum(0, d.births - d.des_k3)                  # births already above the stated desire
+    d["room"] = np.maximum(0, d.des_k3 - d.births)                   # desired births still to come
+    d["no_son"] = ((d.births > 0) & (d.sons_k3.fillna(0) == 0)).astype(float)
+    d["unmarried"] = 1 - d.married
+    r = d if ref is None else ref
+    d["grade_f"] = d.grade.fillna(r.grade.median())
+    d["grade_miss"] = d.grade.isna().astype(float)
+    d["age_f"] = d.age_k3.fillna(r.age_k3.median())
+    return d
+
+
+def ols_fit(df, y, cols):
+    X = np.column_stack([np.ones(len(df))] + [df[c].to_numpy(float) for c in cols])
+    return np.linalg.lstsq(X, df[y].to_numpy(float), rcond=None)[0]
+
+
+def ols_se(df, y, cols):
+    X = np.column_stack([np.ones(len(df))] + [df[c].to_numpy(float) for c in cols])
+    yv = df[y].to_numpy(float)
+    b = np.linalg.lstsq(X, yv, rcond=None)[0]
+    e = yv - X @ b
+    XtXi = np.linalg.inv(X.T @ X)
+    V = XtXi @ (X.T * e**2) @ X @ XtXi  # HC0 robust
+    return b, np.sqrt(np.diag(V))
+
+
+def lambdas(tr):
+    c = tr.dropna(subset=["des_k2"])[["des_k2", "des_k3", "des_k4"]].corr()
+    r12, r23, r13 = c.loc["des_k2", "des_k3"], c.loc["des_k3", "des_k4"], c.loc["des_k2", "des_k4"]
+    return r23, (r13 + r23) / (1 + r12)
+
+
+def past_dev(df, tr):
+    """Past answer(s) in standardized units of the training data, times lambda, in round-4 units."""
+    l1, l2 = lambdas(tr)
+    z3 = (df.des_k3 - tr.des_k3.mean()) / tr.des_k3.std()
+    z2 = (df.des_k2 - tr.des_k2.mean()) / tr.des_k2.std()
+    zavg = np.where(df.des_k2.notna(), (z2.fillna(0) + z3) / 2, z3)
+    lam = np.where(df.des_k2.notna(), l2, l1)
+    return lam * zavg * tr.des_k4.std(), (l1, l2)
+
+
+def gbm():
+    return HistGradientBoostingRegressor(loss="absolute_error", max_iter=300, learning_rate=0.05,
+                                         max_leaf_nodes=15, min_samples_leaf=40, random_state=0)
+
+
+# first-order cohort: answered Q54 before the recall questions (the prediction target)
+s = add_features(p.dropna(subset=["des_k3", "des_k4", "female"]))
+n_second = int((p.des_k4.isna() & p.des_k3.notna() & p.des_k4b.notna() & p.female.notna()).sum())
+out = ["# Task A: descriptives, benchmarks, theory model and reliability", "",
+       "*Generated by `src/theory_and_ml.py`. Aggregates only. Bootstrap over people. Sample: the "
+       f"{len(s):,} people with a numeric answer in round 3 and in round 4's first-order Q54 field "
+       f"(the version that asks it before the recall questions); a further {n_second:,} were assigned "
+       "the version that asks Q54 after the recall questions and are used only in section 4. Round-4 "
+       "interviews ran "
+       f"{int(s.year_k4.min())}-{int(s.year_k4.max())}.*"]
+
+# ---------------------------------------------------------------------------
+# 1. How answers moved between rounds (descriptive)
+# ---------------------------------------------------------------------------
+s["d34"] = s.des_k4 - s.des_k3
+s["gap34"] = s.year_k4 - s.year_k3
+b, se = ols_se(s.dropna(subset=["gap34"]), "d34", ["gap34"])
+w3 = s.dropna(subset=["des_k2", "year_k2"]).copy()
+w3["d23"] = w3.des_k3 - w3.des_k2
+w3["gap23"] = w3.year_k3 - w3.year_k2
+b2, se2 = ols_se(w3, "d23", ["gap23"])
+a3 = p.assign(age=p.year_k3 - p.base_yob, des=p.des_k3, rnd="K-3")[["age", "des", "rnd"]]
+a4 = p.assign(age=p.year_k4 - p.base_yob, des=p.des_k4, rnd="K-4")[["age", "des", "rnd"]]
+aa = pd.concat([a3, a4]).dropna()
+common = sorted(set(aa[aa.rnd == "K-3"].age) & set(aa[aa.rnd == "K-4"].age))
+am = aa[aa.age.isin(common)].groupby(["age", "rnd"]).des.agg(["mean", "size"]).unstack()
+am = am[(am["size"]["K-3"] >= 100) & (am["size"]["K-4"] >= 100)]
+above = s[s.births > s.des_k3]
+bywave = s.groupby("wave_k3").d34.agg(["mean", "size"])
+out += ["", "## 1. How answers moved between rounds (descriptive)", "",
+        f"Mean desired children rose from {s.des_k3.mean():.2f} (round 3) to {s.des_k4.mean():.2f} (round 4). "
+        "Regression of each person's change on the years between interviews (robust SEs):", "",
+        "| Interval | Intercept | Per extra year | N |", "|---|---|---|---|",
+        f"| K-3 to K-4 | {b[0]:+.2f} ({se[0]:.2f}) | {b[1]:+.3f} ({se[1]:.3f}) | {s.gap34.notna().sum():,} |",
+        f"| K-2 to K-3 | {b2[0]:+.2f} ({se2[0]:.2f}) | {b2[1]:+.3f} ({se2[1]:.3f}) | {len(w3):,} |",
+        "", "Same age, different survey round (different people):", "",
+        "| Age | K-3 mean | K-4 mean | Difference | N (K-3 / K-4) |", "|---|---|---|---|---|"]
+for age, r in am.iterrows():
+    out.append(f"| {int(age)} | {r['mean']['K-3']:.2f} | {r['mean']['K-4']:.2f} | "
+               f"{r['mean']['K-4'] - r['mean']['K-3']:+.2f} | {int(r['size']['K-3'])} / {int(r['size']['K-4'])} |")
+out += ["", "**The rise also appears where the wording was nearly unchanged.** Both round-3 questionnaires asked for the total "
+        "including children already born (wave 1: \"give birth to (including those who have already been "
+        "born)\"; wave 2: \"want to have in total (including those whom you have now)\", close to the round-4 "
+        "wording). Mean rise from round 3 to round 4 by round-3 questionnaire wave: "
+        + "; ".join(f"wave {int(w)}: {r['mean']:+.2f} (N = {int(r['size']):,})" for w, r in bywave.iterrows())
+        + ". The rise is not larger where the wording differed more, so it is not explained by round 4 newly "
+        "counting children already born. The comparison does not rule out other wording or interview-mode "
+        "effects.", "",
+        f"**Births above the stated desire.** {len(above):,} people ({len(above)/len(s):.0%}) had more births by "
+        f"round 3 than the total they said they wanted in round 3. Their mean change to round 4 is "
+        f"{above.d34.mean():+.2f}, against {s[s.births <= s.des_k3].d34.mean():+.2f} for everyone else. This is "
+        "compatible with a floor effect (people rarely give a total below the children they already have, though "
+        f"{int((s.des_k4 < s.births).sum()):,} of the {len(s):,} did in round 4, counting round-3 births only) and "
+        "with regression to the mean (the group is selected on unusually low round-3 answers). The comparison "
+        "cannot distinguish them."]
+
+# ---------------------------------------------------------------------------
+# 2. Predictors: population median, OLS baselines, theory model, gradient boosting
+# ---------------------------------------------------------------------------
+folds = rng.integers(0, 5, len(s))
+y = s.des_k4.to_numpy(float)
+P = {k: np.empty(len(s)) for k in ["median", "ols_past", "ols_k3", "theory", "theory_rev", "gbm"]}
+# benchmarks with no personal information, for population quantities: the training folds' mean answer
+# (on the 0-10 scale the agents answer on) and their share wanting five or more
+tr_mean, tr_share5 = np.empty(len(s)), np.empty(len(s))
+coefs, rev_coefs = [], []
+for f in range(5):
+    tr, te = s[folds != f], s[folds == f]
+    P["median"][folds == f] = tr.des_k4.median()
+    tr_mean[folds == f] = np.minimum(tr.des_k4, 10).mean()
+    tr_share5[folds == f] = (tr.des_k4 >= 5).mean()
+    for key, cols in [("ols_past", ["des_k3", "female"]),
+                      ("ols_k3", ["des_k3", "female", "births", "sons_k3", "married"]),
+                      ("theory", THEORY)]:
+        trc, tec = tr.copy(), te.copy()
+        for c in cols:
+            fill = trc[c].median()
+            trc[c], tec[c] = trc[c].fillna(fill), tec[c].fillna(fill)
+        bb = ols_fit(trc, "des_k4", cols)
+        Xt = np.column_stack([np.ones(len(tec))] + [tec[c].to_numpy(float) for c in cols])
+        P[key][folds == f] = Xt @ bb
+        if key == "theory":
+            coefs.append(bb)
+    pd_tr, lam = past_dev(tr, tr)
+    pd_te, _ = past_dev(te, tr)
+    br = ols_fit(tr.assign(resid=tr.des_k4.to_numpy(float) - pd_tr), "resid", REV)
+    Xr = np.column_stack([np.ones(len(te))] + [te[c].to_numpy(float) for c in REV])
+    P["theory_rev"][folds == f] = pd_te + Xr @ br
+    rev_coefs.append(np.r_[br, lam])
+    m = gbm()
+    m.fit(tr[FEAT], tr.des_k4)
+    P["gbm"][folds == f] = m.predict(te[FEAT])
+
+names = {"median": "Population median", "ols_past": "OLS: own K-3 answer + sex",
+         "ols_k3": "OLS: + K-3 births, sons, marriage",
+         "theory": "Theory model, first draft (9 fitted terms)",
+         "theory_rev": "**Theory model (4 slopes + intercept; past-answer weight from round correlations)**",
+         "gbm": "Gradient boosting, 20 round 1-3 features"}
+# each person's cross-fitted predictions, so agents can be scored on the same people
+pd.DataFrame({"pupid": s.pupid.to_numpy(), "des_k4": y, **P, "tr_mean": tr_mean,
+              "tr_share5": tr_share5}).to_pickle(os.path.join(DATA, "cp2_preds.pkl"))
+ref = np.abs(y - P["median"])
+idx = rng.integers(0, len(s), (1000, len(s)))
+res, resr = {}, {}
+out += ["", f"## 2. Predictors of the round-4 answer (cross-fitted, N = {len(s):,})", "",
+        "*MAE in children. 'Rounded' scores each prediction after rounding it to a whole number of children, "
+        "the scale respondents and agents answer on. Rounding helps every fitted model (the constant median is "
+        "unchanged) and changes their order, so both are shown.*", "",
+        "| Predictor | MAE [95% CI] | vs. median [95% CI] | MAE, rounded | RMSE | Exact |", "|---|---|---|---|---|---|"]
+for k, yhat in P.items():
+    e = np.abs(y - yhat)
+    mb = e[idx].mean(1)
+    d = (e[idx] - ref[idx]).mean(1)
+    res[k] = e.mean()
+    resr[k] = np.abs(y - np.round(yhat)).mean()
+    out.append(f"| {names[k]} | {e.mean():.3f} [{np.percentile(mb,2.5):.3f}, {np.percentile(mb,97.5):.3f}] | "
+               f"{e.mean()-ref.mean():+.3f} [{np.percentile(d,2.5):+.3f}, {np.percentile(d,97.5):+.3f}] | "
+               f"{resr[k]:.3f} | {np.sqrt(np.mean((y-yhat)**2)):.2f} | {np.mean(np.round(yhat)==y):.0%} |")
+egb = np.abs(y - P["gbm"])
+egbr = np.abs(y - np.round(P["gbm"]))
+refr = np.abs(y - np.round(P["median"]))
+out += ["", "**Completeness** (Fudenberg et al. 2022): share of gradient boosting's improvement over the "
+        "population median that each model achieves. The answer depends on the scoring convention.", "",
+        "| Model | Completeness, unrounded [95% CI] | Completeness, rounded [95% CI] |", "|---|---|---|"]
+for k in ["ols_past", "ols_k3", "theory", "theory_rev"]:
+    ek, ekr = np.abs(y - P[k]), np.abs(y - np.round(P[k]))
+    cb = (ref[idx].mean(1) - ek[idx].mean(1)) / (ref[idx].mean(1) - egb[idx].mean(1))
+    cbr = (refr[idx].mean(1) - ekr[idx].mean(1)) / (refr[idx].mean(1) - egbr[idx].mean(1))
+    comp = (res["median"] - res[k]) / (res["median"] - res["gbm"])
+    compr = (resr["median"] - resr[k]) / (resr["median"] - resr["gbm"])
+    out.append(f"| {names[k]} | {comp:.0%} [{np.percentile(cb,2.5):.0%}, {np.percentile(cb,97.5):.0%}] | "
+               f"{compr:.0%} [{np.percentile(cbr,2.5):.0%}, {np.percentile(cbr,97.5):.0%}] |")
+
+rc = np.mean(rev_coefs, axis=0)
+out += ["", "**Theory model** (mean across folds). The weight on past answers is computed from the correlations "
+        "between rounds 2, 3 and 4 in the training folds, so it uses other people's round-4 answers. The model "
+        "then fits four slopes and an intercept. Its structure was revised once after the first draft (below) "
+        "was fitted to this cohort, so its fit here is not a pre-specified test.", "",
+        "| Term | Value | Meaning |", "|---|---|---|",
+        f"| weight, one past answer | {rc[-2]:.2f} | on a standardized past answer (equals the K-3/K-4 correlation) |",
+        f"| weight, two past answers | {rc[-1]:.2f} | on the average of two standardized past answers |",
+        f"| intercept | {rc[0]:+.2f} | |"]
+for t_, c_, m_ in zip(REV, rc[1:-2], ["each child born by round 3 (adaptive preferences)",
+                                       "each birth above the round-3 stated desire (floor; see section 1)",
+                                       "parent with no son yet (son preference)", "women vs men"]):
+    out.append(f"| {t_} | {c_:+.3f} | {m_} |")
+pred_sign = {"past_avg": "+ (between 0 and 1: answers are noisy)", "floor": "+",
+             "room": "+ but below past_avg's", "no_son": "+ (son preference)",
+             "unmarried": "?", "female": "?", "grade_f": "- (quantity-quality)", "grade_miss": "n/a",
+             "age_f": "?"}
+out += ["", "First draft (kept for the record; the `room` term had the opposite sign to the one predicted, which "
+        "prompted the revision):", "", "| Term | Coefficient | Predicted sign |", "|---|---|---|"]
+cm = np.mean(coefs, axis=0)
+out.append(f"| intercept | {cm[0]:+.2f} | |")
+for t, c in zip(THEORY, cm[1:]):
+    out.append(f"| {t} | {c:+.3f} | {pred_sign[t]} |")
+
+# ---------------------------------------------------------------------------
+# 3. Reliability of one answer (Heise 1969 three-wave model)
+# ---------------------------------------------------------------------------
+t3 = s.dropna(subset=["des_k2"])[["des_k2", "des_k3", "des_k4"]].to_numpy(float)
+
+
+def heise(x):
+    c = np.corrcoef(x.T)
+    return c[0, 1] * c[1, 2] / c[0, 2], c
+
+
+rel, c = heise(t3)
+hb = [heise(t3[rng.integers(0, len(t3), len(t3))])[0] for _ in range(2000)]
+out += ["", f"## 3. How noisy is a single answer? (Heise three-wave model, N = {len(t3):,})", "",
+        f"Correlations: K-2/K-3 {c[0,1]:.2f}, K-3/K-4 {c[1,2]:.2f}, K-2/K-4 {c[0,2]:.2f}. Implied reliability of "
+        f"the round-3 answer: **{rel:.2f}** (bootstrap 95% CI {np.percentile(hb,2.5):.2f} to "
+        f"{np.percentile(hb,97.5):.2f}). Implied stability of the underlying preference: {c[0,2]/c[1,2]:.2f} "
+        f"(K-2 to K-3) and {c[0,2]/c[0,1]:.2f} (K-3 to K-4).", "",
+        "The estimate assumes equal error variance across rounds and uncorrelated errors, and it is imprecise. "
+        "It says a single answer carries a lot of noise. It does not by itself give a ceiling on how well the "
+        "round-4 answer can be predicted, and it gives no ceiling on MAE."]
+
+# ---------------------------------------------------------------------------
+# 4. Out-of-cohort test: people assigned the version that asks Q54 after the recall questions
+# ---------------------------------------------------------------------------
+c2 = add_features(p[p.des_k4.isna()].dropna(subset=["des_k3", "des_k4b", "female"]), ref=s)
+y2 = c2.des_k4b.to_numpy(float)
+Q = {"median": np.full(len(c2), s.des_k4.median())}
+cols = ["des_k3", "female", "births", "sons_k3", "married"]
+trc, tec = s.copy(), c2.copy()
+for col in cols:
+    fill = trc[col].median()
+    trc[col], tec[col] = trc[col].fillna(fill), tec[col].fillna(fill)
+Q["ols_k3"] = np.column_stack([np.ones(len(tec))] + [tec[col].to_numpy(float) for col in cols]) @ ols_fit(trc, "des_k4", cols)
+pd_s, _ = past_dev(s, s)
+br = ols_fit(s.assign(resid=y - pd_s), "resid", REV)
+Q["theory_rev"] = past_dev(c2, s)[0] + np.column_stack([np.ones(len(c2))] + [c2[col].to_numpy(float) for col in REV]) @ br
+m = gbm()
+m.fit(s[FEAT], s.des_k4)
+Q["gbm"] = m.predict(c2[FEAT])
+idx2 = rng.integers(0, len(c2), (1000, len(c2)))
+out += ["", f"## 4. Out-of-cohort test (N = {len(c2):,})", "",
+        f"Models fitted on all {len(s):,} first-order respondents, then applied unchanged to the {len(c2):,} people "
+        "assigned the version that asks Q54 after the recall questions "
+        f"({int((c2.recall_k4 != True).sum()):,} of them have no recorded answer to recall questions 60 or 61). "
+        "Their outcomes were excluded from fitting and from every modelling choice. These results were first "
+        "examined during the first external review, after the models were fixed.", "",
+        "| Predictor | MAE [95% CI] | MAE, rounded |", "|---|---|---|"]
+for k, yhat in Q.items():
+    e = np.abs(y2 - yhat)
+    mb = e[idx2].mean(1)
+    out.append(f"| {names[k]} | {e.mean():.3f} [{np.percentile(mb,2.5):.3f}, {np.percentile(mb,97.5):.3f}] | "
+               f"{np.abs(y2 - np.round(yhat)).mean():.3f} |")
+u = np.r_[y, y2]
+cf = np.r_[s.des_k3.to_numpy(float), c2.des_k3.to_numpy(float)]
+out += ["", f"Both cohorts together (N = {len(u):,}): population-median MAE {np.abs(u - np.median(u)).mean():.3f}; "
+        f"carrying forward each person's own round-3 answer {np.abs(u - cf).mean():.3f}."]
+
+os.makedirs(RESULTS, exist_ok=True)
+open(os.path.join(RESULTS, "taskA_2_theory_ml.md"), "w").write("\n".join(out) + "\n")
+print("\n".join(out))

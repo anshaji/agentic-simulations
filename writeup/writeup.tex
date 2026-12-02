@@ -1,0 +1,81 @@
+\documentclass[10pt]{article}
+\usepackage[letterpaper,margin=0.68in]{geometry}
+\usepackage{mathptmx}
+\usepackage[T1]{fontenc}
+\usepackage{booktabs}
+\usepackage{enumitem}
+\usepackage[hidelinks]{hyperref}
+\usepackage{titlesec}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{3.5pt}
+\titleformat{\section}{\normalsize\bfseries}{}{0pt}{}
+\titlespacing*{\section}{0pt}{6pt}{1.5pt}
+\setlist{nosep,leftmargin=1.2em}
+\pagestyle{empty}
+
+\begin{document}
+
+{\large\bfseries When can a simulated person be trusted? Testing LLM agents against a Kenyan panel and a randomized experiment}\\[2pt]
+Akash Shaji \quad\textbar\quad December 2026 \quad\textbar\quad Code, full tables and audit notes: repository \texttt{README.md}
+
+\section{The question}
+AI agents built from people's data are starting to stand in for survey respondents. Whether that is useful depends on one thing: \emph{when are the agents' answers good enough to act on, and how would we know?} I test agents against two kinds of ground truth in the public Kenya Life Panel Survey (KLPS), a cohort followed since 1998. The main lesson is that the answer depends on the decision: the same agents were accurate for one use and clearly wrong for another, and the error of the agents' single best answers did not say which.
+
+\section{Design}
+\textbf{Task A (individuals over time).} From a person's records in survey rounds 1--3 (2003--2014), predict their round-4 answer (2018--2021, five to eight years after their round-3 interview) to ``If you could choose exactly, how many children do you want in total?'' The cohort is the 3,695 people with numeric answers in rounds 3 and 4 who were assigned the questionnaire version that asks this before round 4's recall questions; 958 people assigned the other order are a held-out test for the statistical benchmarks. Agents (\texttt{claude-opus-5-5} and \texttt{claude-sonnet-5-5}) were run on 1,000 of the 3,695: a 100-person pilot, then 900 more. Each person gets three personas (demographics only; full history; full history plus a paragraph of theory about noisy answers and preferences adapting to births), each asked in three wordings. An agent returns a probability for every answer from 0 to 10+ and a single most likely answer. Benchmarks are fitted on other people (5-fold): the population median, OLS, gradient boosting on 20 features, and a small theory model with four slopes. \textbf{Task B (an intervention).} For 600 people in the school deworming study, where the order in which schools were phased in was randomized (300 treated in 48 schools, 300 control in 25), agents see sex, birth year, 1998 school standard and the pupil's assumed years of free deworming, and predict three adult outcomes. API cost: about \$64.
+
+\section{Finding 1: on individual prediction, the best agents show no clear difference from a four-slope model}
+\begin{center}\small
+\begin{tabular}{lcc}
+\toprule
+Mean absolute error in children, 900 people outside the pilot & Opus 5.5 & Sonnet 5.5\\
+\midrule
+Population median & \multicolumn{2}{c}{1.04}\\
+Theory model, four slopes (as fitted / rounded to whole children) & \multicolumn{2}{c}{0.91 / 0.89}\\
+Gradient boosting, 20 features (as fitted / rounded) & \multicolumn{2}{c}{0.92 / 0.91}\\
+Agent, demographics only (single answer) & 1.01 & 1.01\\
+Agent, full history (single answer / median of its distribution) & 1.00 / 0.93 & 0.96 / 0.89\\
+Agent, full history + theory note (single answer / distribution median) & 0.95 / 0.89 & 0.93 / 0.96\\
+\bottomrule
+\end{tabular}
+\end{center}
+The ground truth is noisy. A person's own round-3 answer predicts round 4 worse than the population median does (1.15 against 1.03 over all 4,653 people), and a three-wave model puts the reliability of one answer at 0.44 (95\% CI 0.28 to 0.65). So the fair bar is a simple model, not a perfect score. Scored on the median of their distribution, full-history agents beat the population median by 0.08 to 0.15 children. Against the theory model, the best agent of each model differs by $-0.02$ (95\% CI $-0.05$ to $+0.02$) for Opus and $-0.02$ ($-0.05$ to $+0.01$) for Sonnet, and by less than 0.01 once the model's predictions are rounded: no clear difference. The best configuration of each model was picked on this evaluation, which favours the agents. Against gradient boosting, Sonnet's best agent is ahead by 0.03 ($-0.06$ to $-0.001$) as fitted and not clearly ahead once boosting is rounded. On the 958 held-out people the benchmarks hold up (median 1.03, theory model 0.91, boosting 0.89). The theory note lowered Opus's single-answer error by 0.05 ($-0.075$ to $-0.023$). On Sonnet it gave no clear gain there and made the distribution median worse by 0.07.
+
+\section{Finding 2: whether the simulation is good enough depends on the decision}
+Suppose a team needs one number from a simulated survey of these 1,000 people: the share who want five or more children. The real share is 32.3\%. (Means count answers above 10 as 10, the top of the agents' scale.)
+\begin{center}\small
+\begin{tabular}{lccc}
+\toprule
+Survey of the 1,000 built from & Mean (real: 4.12) & Share wanting 5+ & Error, points (95\% CI)\\
+\midrule
+Opus, full history: probabilities & 3.94 & 28.2\% & $-4.1$ ($-6.7$, $-1.5$)\\
+Opus, + theory note: probabilities & 4.21 & 35.5\% & $+3.2$ ($+0.7$, $+5.9$)\\
+Sonnet, full history: probabilities & 4.25 & 33.4\% & $+1.1$ ($-1.5$, $+3.7$)\\
+Sonnet, + theory note: probabilities & 4.73 & 46.4\% & $+14.1$ ($+11.6$, $+16.7$)\\
+Any agent: single most likely answers & 3.5--4.1 & 1--20\% & $-13$ to $-32$\\
+Theory model (point predictions) & 4.12 & 27.6\% & $-4.7$ ($-7.7$, $-1.6$)\\
+No model: each person's own round-3 answer & 3.36 & 11.2\% & $-21.1$ ($-24.2$, $-18.1$)\\
+No model: cross-fitted round-4 cohort average & 4.09 & 32.2\% & $-0.1$ ($-2.9$, $+2.8$)\\
+\bottomrule
+\end{tabular}
+\end{center}
+Without the theory note, Sonnet predicts 33.4\%, about one point too high. With the note, it predicts 46.4\%, which is 14 points too high. The rise is about 13 points in all three prompt wordings. Judged on single-answer error the two prompts look alike (0.96 and 0.93 on the 900 above), and the note even looks slightly better, so that score would have missed the shift. Scores built from the probabilities did catch it: on the same 900 the note worsened the distribution-median error by 0.07 and the Brier score for ``wants five or more'' by 0.018 (0.009 to 0.028). A team with a five-point tolerance would accept one prompt and reject the other. The last two rows put this in proportion. Carrying round-3 answers forward missed the tolerance by 21 points. The cohort's own round-4 average, from other people's real answers, met it. So Sonnet with full history did here what stale data could not; how agents perform where no survey can be run was not tested. The note that improved Opus's individual accuracy pushed Sonnet's 5+ estimate outside the tolerance, so a prompt has to be validated per model and per quantity.
+
+\section{Finding 3: single answers and probability distributions behave differently}
+Asked for the single most likely answer, full-history agents without the theory note repeat the person's round-3 answer 72--76\% of the time (real people: 32\%; 50--65\% with the note), come out 0.5 to 0.6 children too low, and put only 9--10\% of people at five or more. Their probability distributions do not share this: for three of the four full-history agents the mean is within 0.2 children of the truth and the 5+ share within about four points. Demographics-only agents answer ``about 4'' for nearly everyone. The standard deviation of their answers is 0.3 to 0.4 against 1.5 in the real answers, and the correlation with the real answer is 0.24 to 0.28 against 0.5 with full history. They look acceptable on average error while strongly compressing the differences between people. An evaluation has to score the output that will actually be used.
+
+\section{Finding 4: the intervention test shows wrong levels clearly, and cannot rank the effects}
+Real round-4 effects of deworming, re-estimated from the public data with the published specification: $+5.4$ points on urban residence (95\% CI $-0.5$ to $+11.3$) and $+3.1$ points on working any hours in a wage job or self-employment ($-1.5$ to $+7.6$). With a prompt that does not name the study, the agents' predictions imply $+1.5$ and $+1.5$ points (Opus) and $+0.2$ and $+0.3$ (Sonnet). On the same 600 people the difference between the real and simulated effect has an interval of about $\pm12.5$ points, so this experiment cannot say whether the agents understate the effect. Two things are clear. \textbf{Levels are wrong:} agents place 27--34\% of this cohort in towns against 57\% in reality (Opus $-23$ points, CI $-27$ to $-18$; Sonnet $-30$) and 45--48\% in wage or self-employment against 67\%. \textbf{Apparent precision is an artifact of the output format:} a regression on the agents' probabilities gives standard errors of 0.2--0.5 points, but if each agent gives one yes/no answer, as a respondent would, the standard error is about 6 points (5.7 to 6.5), similar to the 6.3 in the real data. Naming the study moved the implied effects by about a point or less, in no consistent direction; both prompts reveal the place, the lottery and the medicine, so recognition of the study is not ruled out.
+
+\section{What this means for trusting a simulation}
+\begin{enumerate}
+\item \textbf{Name the decision and its tolerance first.} ``Is the model accurate?'' had no single answer here; ``is the 5+ share within five points?'' did.
+\item \textbf{Score what will be used,} with a score that can see it: the distribution or the single answer, the individual or the population quantity.
+\item \textbf{Benchmark against simple models, stale data and the noise in the ground truth.} Beating the average was easy; beating four slopes was not shown.
+\item \textbf{Check power before testing an intervention,} and never read a simulated effect's standard error as precision.
+\end{enumerate}
+
+\section{Limits and corrections}
+The agents were built from survey records, not long interviews, and the people are from rural western Kenya, so this is a hard case and not a verdict on interview-based agents. Prompts gave the round-4 interview year. Persona schooling was the highest standard or form attended, worded ``completed'', and left out the college or university that 148 of the 1,000 had attended (their errors are no larger; see the subgroup tables). Earnings were labelled ``2017 dollars'' without saying they are at purchasing power parity. The pilot informed two choices (scoring the distribution, adding the theory note); the 900 guard against that, but not against the theory model having been revised after it was first fitted to this cohort, its weight on past answers using other people's round-4 answers, or the theory note being written after that analysis. Task B is one intervention. The model that served each call was recorded for Task B and for 162 Task A calls (always the requested one), and not for the other Task A calls. Three rounds of independent audit shaped this version. The first found errors that changed results (wrong school standards in every Task B persona; 5+ shares computed from single answers), corrected by a re-run and a rescoring. The later rounds reproduced every table and narrowed several claims. \texttt{reports/cp5\_review\_and\_revision.md} lists every change. Data: KLPS (Miguel, Walker and the KLPS team, CEGA); Hamory, Miguel, Walker, Kremer and Baird (2021); M\"uller, Hamory, Johnson-Hanks and Miguel (2022). This is an independent project, not a KLPS or CEGA output.
+
+\end{document}
