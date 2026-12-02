@@ -9,6 +9,16 @@ AI agents built from people's data are being used to stand in for survey respond
 - **Task A: individuals over time.** Given a person's records from survey rounds 1–3 (2003–2014), predict their answer in round 4 (2018–2021) to *"If you could choose exactly, how many children do you want in total?"* The cohort is 3,695 people; agents were run on 1,000 of them (a 100-person pilot, then 900 more).
 - **Task B: a real intervention.** Given 1998 facts and the pupil's assumed years of free deworming (worded in the prompt as the years the school gave free medicine while the pupil was enrolled; the order in which schools were phased in was randomized), predict adult outcomes about 20 years later. 600 people: 300 treated in 48 schools, 300 control in 25.
 
+## Motivation
+
+Simulations of people are often built from a single snapshot: an interview, a survey, a record of past choices. That works only if the preferences in the snapshot are the ones that drive later behavior. Two bodies of evidence suggest the assumption is fragile.
+
+First, stated preferences respond to experience. In Demographic and Health Surveys from 82 countries, Anttila-Hughes, Borden, Shaji, Lamson and Jina (in preparation) find that a first-born daughter raises the number of daughters a mother says she wants. Second, people often do not see their own preferences change. In the Kenya Life Panel Survey, women's fertility desires were quite unstable across three waves over nine years, yet most perceived their desires as stable, and few expected the increases that were in fact common (Müller, Hamory, Johnson-Hanks and Miguel, 2022).
+
+If preferences drift and people underestimate the drift, an agent built from one snapshot faces two risks. It may reproduce a person's answers today and miss how they will change. It may also carry the person's own sense of stability forward and repeat the last answer.
+
+This repository tests that on the same panel. Agents built from a person's earlier survey rounds predict the same question five to eight years later. The result bears the concern out for single answers: full-history agents repeated the person's previous answer 72–76% of the time, against 32% for real people, and came out about half a child too low.
+
 ## Main findings
 
 | | Finding |
